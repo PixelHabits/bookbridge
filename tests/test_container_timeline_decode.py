@@ -64,6 +64,14 @@ class TestContainerTimelineDecision(unittest.TestCase):
             duration_ts=str(1000 * 2048), nb_frames="1000",
         ))
 
+    def test_xhe_aac_gets_the_filter_without_a_header_gap(self):
+        # Rhythm of War's real header shows no gap, yet a plain decode drops
+        # the audio of about a quarter of its packets.
+        self.assertEqual(self._decide(
+            codec_name="aac", profile="xHE-AAC", sample_rate="44100", time_base="1/44100",
+            duration_ts="9119370534", nb_frames="8905703",
+        ), CONTAINER_TIMELINE_FILTER)
+
     def test_non_aac_and_unprobeable_files_decode_as_before(self):
         self.assertIsNone(self._decide(codec_name="mp3", sample_rate="44100"))
         with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "ffprobe")):

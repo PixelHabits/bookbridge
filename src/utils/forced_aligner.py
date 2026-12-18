@@ -72,9 +72,10 @@ def container_timeline_filter(path: Union[str, os.PathLike]) -> Optional[str]:
     """The ffmpeg ``-af`` filter that keeps ``path``'s decode on its container
     timeline, or ``None`` when it needs none (or cannot be probed).
 
-    Reads only the stream header: an AAC track whose declared duration exceeds
-    ``nb_frames`` x samples-per-frame has timestamp gaps a plain decode would
-    drop (see :data:`CONTAINER_TIMELINE_FILTER`). Anything else decodes as before.
+    Reads only the stream header. An xHE-AAC track always gets the filter. Any
+    other AAC track gets it when its declared duration exceeds ``nb_frames`` x
+    samples-per-frame: those are timestamp gaps a plain decode would drop (see
+    :data:`CONTAINER_TIMELINE_FILTER`). Anything else decodes as before.
     """
     import subprocess
 
@@ -88,6 +89,11 @@ def container_timeline_filter(path: Union[str, os.PathLike]) -> Optional[str]:
         fields = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
         if fields.get("codec_name") != "aac":
             return None
+        # FFmpeg's USAC decoder rejects some xHE-AAC packets ("Not yet implemented")
+        # and drops their audio; filling the gaps keeps the decode on the clock.
+        if fields.get("profile") == "xHE-AAC":
+            logger.info("⏱️ Audio '%s' is xHE-AAC; decoding on the container timeline", path)
+            return CONTAINER_TIMELINE_FILTER
         num, den = (int(x) for x in fields["time_base"].split("/"))
         declared = int(fields["duration_ts"]) * num / den
         samples_per_frame = 2048 if fields.get("profile", "").startswith("HE-AAC") else 1024
