@@ -2418,6 +2418,30 @@ def _xpointer_block(xpointer: str) -> tuple[str, bool]:
     return m.group(1), int(m.group(2)) == 0
 
 
+def _book_file_for_hash(doc_hash, book) -> str:
+    """The book's own file that ``doc_hash`` names, or "" when that is not proven.
+
+    A document matched by its file caches the filename. A document BookBridge linked
+    itself caches none, so its hash must be the content hash of one of the book's files.
+    """
+    book_files = [name for name in (
+        str(getattr(book, "ebook_filename", "") or "").strip(),
+        str(getattr(book, "original_ebook_filename", "") or "").strip(),
+    ) if name]
+    document = _database_service.get_kosync_document(doc_hash)
+    cached = str(getattr(document, "filename", "") or "").strip() if document else ""
+    if cached:
+        return cached if cached in book_files else ""
+    parser = _container.ebook_parser()
+    for name in book_files:
+        try:
+            if parser.get_kosync_content_id(parser.resolve_book_path(name)) == doc_hash:
+                return name
+        except FileNotFoundError:
+            continue
+    return ""
+
+
 def _put_not_behind_in_text(doc_hash, book_or_doc, new_progress, baseline_progress,
                             new_pct: float, baseline_pct: float) -> bool:
     """True when a pushed XPointer sits at or after the stored one in the book's text.
@@ -2453,13 +2477,8 @@ def _put_not_behind_in_text(doc_hash, book_or_doc, new_progress, baseline_progre
             return False
         # The pushed XPointer belongs to this hash's file. Only resolve when that file
         # is the book's own, so a different EPUB layout cannot reverse the order.
-        document = _database_service.get_kosync_document(doc_hash)
-        filename = str(getattr(document, "filename", "") or "").strip() if document else ""
-        book_files = {
-            str(getattr(book, "ebook_filename", "") or "").strip(),
-            str(getattr(book, "original_ebook_filename", "") or "").strip(),
-        }
-        if not filename or filename not in book_files:
+        filename = _book_file_for_hash(doc_hash, book)
+        if not filename:
             return False
         parser = _container.ebook_parser()
         new_index = parser.resolve_xpath_to_index(filename, new_progress)
@@ -5171,30 +5190,19 @@ def _book_states_response(doc_id, book):
             and within_pct_bound
         ):
             try:
-                def _cached_filename(document_hash):
-                    document = _database_service.get_kosync_document(document_hash)
-                    return str(getattr(document, "filename", "") or "").strip() if document else ""
-
-                filename = _cached_filename(state_doc_id)
-
                 # Both XPaths are resolved against this one file, but the synced
                 # State's XPath was generated against the book's own ebook file.
                 # A manual link can point kosync_doc_id at a device hash whose
                 # cached filename is a different EPUB build, and DocFragment
                 # indices need not line up across builds — so only compare when
                 # the document's file IS the book's file.
-                book_files = {
-                    str(getattr(book, "ebook_filename", "") or "").strip(),
-                    str(getattr(book, "original_ebook_filename", "") or "").strip(),
-                }
-                book_files.discard("")
+                filename = _book_file_for_hash(state_doc_id, book)
 
-                comparable = bool(filename) and filename in book_files
+                comparable = bool(filename)
                 if comparable and cross_hash:
                     # Linked hashes can belong to different EPUB layouts, including
-                    # the book's original copy. Resolve only the same cached file.
-                    device_filename = _cached_filename(device_doc_id)
-                    comparable = device_filename == filename
+                    # the book's original copy. Resolve only the same file.
+                    comparable = _book_file_for_hash(device_doc_id, book) == filename
 
                 if comparable:
                     cache_key = (state_doc_id, filename, sibling_xpath, synced_xpath)

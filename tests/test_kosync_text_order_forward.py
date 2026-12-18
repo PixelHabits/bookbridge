@@ -75,6 +75,25 @@ class TestPutNotBehindInText(unittest.TestCase):
         self.assertFalse(self._check(P_1197, P_1100, indexes))
         self.parser.resolve_xpath_to_index.assert_not_called()
 
+    def test_linked_document_without_a_cached_file_counts_when_its_hash_is_the_books_file(self):
+        # BookBridge links the hash itself, so the row caches no filename. The reader
+        # counts by chapter bytes and reports less for a later paragraph.
+        stored = "/body/DocFragment[123]/body/div/section/p[11].0"
+        pushed = "/body/DocFragment[123]/body/div[1]/section[1]/p[15]/text()[1].90"
+        self.db.get_kosync_document.return_value = SimpleNamespace(filename=None, linked_abs_id="abs-1")
+        self.parser.resolve_book_path.side_effect = lambda name: f"/books/{name}"
+        self.parser.get_kosync_content_id.side_effect = {"/books/book.epub": "doc-1"}.get
+        self.assertTrue(self._check(pushed, stored, {pushed: 5400, stored: 5000},
+                                    new_pct=0.755596, old_pct=0.7628))
+        self.parser.resolve_xpath_to_index.assert_any_call("book.epub", pushed)
+
+    def test_document_without_a_cached_file_needs_the_books_file_hash(self):
+        self.db.get_kosync_document.return_value = SimpleNamespace(filename=None)
+        self.parser.resolve_book_path.side_effect = lambda name: f"/books/{name}"
+        self.parser.get_kosync_content_id.side_effect = {"/books/book.epub": "other-build"}.get
+        self.assertFalse(self._check(P_1197, P_1100, {P_1197: 5197, P_1100: 5100}))
+        self.parser.resolve_xpath_to_index.assert_not_called()
+
     def test_original_ebook_file_counts_as_the_books_file(self):
         self.db.get_kosync_document.return_value = SimpleNamespace(filename="orig.epub")
         book = SimpleNamespace(ebook_filename="book.epub", original_ebook_filename="orig.epub")
