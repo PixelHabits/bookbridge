@@ -1,0 +1,134 @@
+name: image
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  push:
+    branches:
+      - patched
+  workflow_dispatch:
+
+# Every run builds the tip of patched, one run at a time, so the last run to start publishes the newest commit.
+concurrency:
+  group: image
+
+permissions:
+  contents: read
+  packages: write
+  statuses: write
+
+env:
+  IMAGE: ghcr.io/pixelhabits/bookbridge
+  UPSTREAM_REPO: cporcellijr/bookbridge
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patched
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: patched
+          fetch-depth: 0
+      - name: Find upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$UPSTREAM_REPO" --json tagName --jq .tagName)
+          git fetch --quiet --no-tags "https://github.com/$UPSTREAM_REPO.git" "+refs/tags/$tag:refs/tags/$tag"
+          head=$(git rev-parse HEAD)
+          build="${tag#v}-$(git rev-parse --short HEAD)"
+          failure="Cannot build on $tag"
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "head=$head"
+            echo "build=$build"
+            echo "failure=$failure"
+          } >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "$IMAGE:$build" > /dev/null 2>&1; then
+            echo "$IMAGE:$build is already published"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A conflict or a failing test stays reported on the tip of patched; scheduled runs skip it until patched or the release changes.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            reported=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" \
+              --jq '.statuses[] | select(.context == "image") | .description')
+            if [ "$reported" = "$failure" ]; then
+              echo "Already reported: $failure"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Rebase onto the release
+        id: rebase
+        if: steps.release.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "patched already contains $TAG"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git rebase "$TAG"; then
+            {
+              echo "### Rebase of patched onto $TAG conflicts"
+              echo
+              echo "Stopped at $(git log -1 --format='%h %s' REBASE_HEAD) on:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            git rebase --abort
+            exit 1
+          fi
+      - name: Set up Python
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11' # the Dockerfile's base image
+      - name: Install test dependencies
+        if: steps.release.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          pip install -r requirements.txt 'pytest>=9,<10'
+      - name: Test
+        id: test
+        if: steps.release.outputs.skip != 'true'
+        run: python -m pytest tests/test_container_timeline_decode.py
+      - name: Set up Docker Buildx
+        if: steps.release.outputs.skip != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        if: steps.release.outputs.skip != 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        if: steps.release.outputs.skip != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:patched
+            ${{ env.IMAGE }}:${{ steps.release.outputs.build }}
+          build-args: APP_VERSION=${{ steps.release.outputs.version }}
+          labels: org.opencontainers.image.source=https://github.com/PixelHabits/bookbridge
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Report a failure a retry cannot fix
+        if: failure() && (steps.rebase.outcome == 'failure' || steps.test.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ steps.release.outputs.head }}
+          FAILURE: ${{ steps.release.outputs.failure }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" \
+            -f state=failure -f context=image -f description="$FAILURE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
